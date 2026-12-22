@@ -25,29 +25,31 @@ static Bytes compress(const Image& m, bool alpha) {
    }
    return out;
 }
-void writeTexture(Writer& w, const std::string& name, const Image& img, bool alpha) {
+static void textureChunk(Writer& w, const std::string& name, int W, int H, bool alpha, const std::vector<Bytes>& mips, size_t from) {
    u32 fmt; memcpy(&fmt, alpha ? "DXT5" : "DXT1", 4);
-   int mips = 1; for (int s = std::max(img.w, img.h); s > 1; s /= 2) ++mips;
    size_t t = w.begin("tex_");
    size_t a = w.begin("NAME"); w.str(name); w.end(a);
    a = w.begin("INFO"); w.u32_(1); w.u32_(fmt); w.end(a);
    size_t f = w.begin("FMT_");
-   a = w.begin("INFO"); w.u32_(fmt); w.put<u16>(u16(img.w)); w.put<u16>(u16(img.h)); w.put<u16>(1); w.put<u16>(u16(mips)); w.u32_(1); w.end(a);
-   size_t face = w.begin("FACE"); Image cur = img;
-   for (int i = 0; i < mips; ++i) {
-      if (i) cur = halve(cur);
-      Bytes d = compress(cur, alpha); size_t l = w.begin("LVL_");
-      a = w.begin("INFO"); w.u32_(u32(i)); w.u32_(u32(d.size())); w.end(a);
-      a = w.begin("BODY"); w.raw(d.data(), d.size()); w.end(a); w.end(l);
+   a = w.begin("INFO"); w.u32_(fmt); w.put<u16>(u16(std::max(1, W >> from))); w.put<u16>(u16(std::max(1, H >> from))); w.put<u16>(1); w.put<u16>(u16(mips.size() - from)); w.u32_(1); w.end(a);
+   size_t face = w.begin("FACE");
+   for (size_t i = from; i < mips.size(); ++i) {
+      size_t l = w.begin("LVL_");
+      a = w.begin("INFO"); w.u32_(u32(i - from)); w.u32_(u32(mips[i].size())); w.end(a);
+      a = w.begin("BODY"); w.raw(mips[i].data(), mips[i].size()); w.end(a); w.end(l);
    }
    w.end(face); w.end(f); w.end(t);
+}
+void writeTexture(Writer& full, Writer& half, const std::string& name, const Image& img, bool alpha) {
+   std::vector<Bytes> mips; for (Image cur = img;;) { mips.push_back(compress(cur, alpha)); if (cur.w == 1 && cur.h == 1) break; cur = halve(cur); }
+   textureChunk(full, name, img.w, img.h, alpha, mips, 0); textureChunk(half, name, img.w, img.h, alpha, mips, img.w > 256 || img.h > 256 ? 1 : 0);
 }
 
 static u32 packB(float r, float g, float b) { auto c = [](float v) { return u32(clampf(std::floor(v * 255 + 0.5f), 0, 255)); }; return 0xFF000000u | c(r) << 16 | c(g) << 8 | c(b); }
 
-void writeModel(Writer& w, const OutModel& m) {
+size_t writeModel(Writer& w, const OutModel& m) {
    const size_t nb = m.bones.size();
-   if (!nb || nb > 255) throw Error("bad bone count");
+   if (!nb || nb > 127) throw Error("bad bone count");
    size_t s = w.begin("skel");
    size_t a = w.begin("INFO"); w.str(m.name); w.u32_(u32(nb)); w.end(a);
    a = w.begin("NAME"); for (auto& b : m.bones) w.str(b); w.end(a);
@@ -85,6 +87,7 @@ void writeModel(Writer& w, const OutModel& m) {
          todo.swap(rest);
       }
    }
+   if (segs.size() > 512) throw Error("the avatar needs too many separate parts");
    size_t md = w.begin("modl");
    a = w.begin("NAME"); w.str(m.name); w.end(a);
    a = w.begin("NODE"); w.str(m.bones[0]); w.end(a);
@@ -96,7 +99,7 @@ void writeModel(Writer& w, const OutModel& m) {
       a = w.begin("INFO"); w.u32_(4); w.u32_(n); w.u32_(u32(sg.idx.size() / 3)); w.end(a);
       a = w.begin("MTRL"); w.u32_(1u | (sg.g->cutout ? 2u : 0u) | (sg.g->twoSided ? 65536u : 0u)); w.u32_(0xFFFFFFFF); w.u32_(0xFF000000); w.u32_(50); w.u32_(0); w.u32_(0); w.str(""); w.end(a);
       a = w.begin("RTYP"); w.str("Normal"); w.end(a);
-      a = w.begin("MNAM"); w.str(m.name); w.end(a);
+      a = w.begin("MNAM"); w.str(sg.g->material.empty() ? m.name : sg.g->material); w.end(a);
       a = w.begin("TNAM"); w.u32_(0); w.str(sg.g->texture); w.end(a);
       V3 bl{1e9f, 1e9f, 1e9f}, bh{-1e9f, -1e9f, -1e9f}; for (u32 vi : sg.verts) for (int k = 0; k < 3; ++k) { bl[k] = std::min(bl[k], m.verts[vi].pos[k]); bh[k] = std::max(bh[k], m.verts[vi].pos[k]); }
       a = w.begin("BBOX"); w.v3(bl); w.v3(bh); w.end(a);
@@ -132,7 +135,7 @@ void writeModel(Writer& w, const OutModel& m) {
    a = w.begin("NAME"); w.str(m.name); w.end(a);
    a = w.begin("INFO"); w.u32_(0); w.f32(1.0f); w.u32_(0); w.end(a);
    a = w.begin("LOD0"); w.str(m.name); w.u32_(tris); w.end(a);
-   w.end(gm);
+   w.end(gm); return segs.size();
 }
 
 // ---- animation bank ("zaa_") ----

@@ -1,5 +1,9 @@
 // Fits an avatar onto a unit: the unit's bone orientations and height, the avatar's own proportions.
 #include "avatar.h"
+#ifndef BONES_PER_MODEL                                             // tests use a small number to force splitting
+#define BONES_PER_MODEL 120
+#endif
+static const size_t kBonesPerModel = BONES_PER_MODEL;
 
 static const int kParent[HB_COUNT] = {-1, Hips, Spine, Chest, UpperChest, Neck, UpperChest, LShoulder, LUpperArm, LLowerArm, UpperChest, RShoulder, RUpperArm, RLowerArm,
                                       Hips, LUpperLeg, LLowerLeg, LFoot, Hips, RUpperLeg, RLowerLeg, RFoot};
@@ -63,7 +67,12 @@ Repose repose(const V3* J, const bool* has, const Xform* S, const bool* hasFinge
    return R;
 }
 
-RigResult rigAvatar(const Avatar& A, const UnitRig& U, const std::string& id) {
+void writePages(const Avatar& A, const std::string& name, Bytes& full, Bytes& half) {
+   Writer f, h; size_t a = f.begin("ucfb"), b = h.begin("ucfb"); for (size_t i = 0; i < A.pages.size(); ++i) writeTexture(f, h, name + strf("_%zu", i), A.pages[i].img, A.pages[i].cutout);
+   f.end(a); h.end(b); full = std::move(f.b); half = std::move(h.b);
+}
+
+RigResult rigAvatar(const Avatar& A, const UnitRig& U, const std::string& id, const std::string& textures) {
    // Stock bind pose of every joint, by bone CRC.
    std::map<u32, Xform> st; for (size_t i = 0; i < U.hi.bones.size(); ++i) st[boneCrc(U.hi.bones[i])] = U.hi.world[i];
    std::set<u32> joints; for (auto& j : U.skel) joints.insert(j.crc);
@@ -91,16 +100,25 @@ RigResult rigAvatar(const Avatar& A, const UnitRig& U, const std::string& id) {
    V3 P[HB_COUNT]; P[Hips] = J[Hips];
    for (int b = 1; b < HB_COUNT; ++b) P[b] = P[kParent[b]] + Q[kParent[b]].rot(J[b] - J[kParent[b]]);
 
-   auto poseMesh = [&](const std::vector<AvVertex>& in) {
+   // Springs and colliders move with the body part they hang from, exactly like the vertices around them.
+   auto follow = [&](V3 p, int b) { b = remap[b]; return P[b] + Q[b].rot(p * s - J[b]); };
+   std::vector<AvSpring> springs(A.springs); std::vector<AvCollider> colliders(A.colliders);
+   for (auto& q : springs) { q.pos = follow(q.pos, q.anchor); q.tail = follow(q.tail, q.anchor); q.anchor = remap[q.anchor]; }
+   for (auto& c : colliders) { c.a = follow(c.a, c.anchor); c.b = follow(c.b, c.anchor); c.anchor = remap[c.anchor]; }
+
+   // physical: hair and cloth keep their spring bones. Otherwise they get a stand-in that needs no simulation.
+   auto poseMesh = [&](const std::vector<AvVertex>& in, bool physical) {
       std::vector<AvVertex> out(in);
       const float hipY = (J[LUpperLeg].y + J[RUpperLeg].y) * .5f, kneeY = (J[LLowerLeg].y + J[RLowerLeg].y) * .5f, half = std::max(.02f, std::fabs(J[LUpperLeg].x - J[RUpperLeg].x) * .5f);
       for (auto& v : out) {
          V3 p = v.pos * s; for (u8& b : v.bone) b = u8(remap[b]);
          // Skirts and coats hang from the hips in VRoid; let them follow the legs. Long hair follows the back.
-         if (v.loose && v.bone[0] == Hips && p.y < hipY) {
+         const bool spring = physical && v.sprung();
+         if (!spring) for (i16& q : v.spr) q = -1;
+         if (!spring && v.loose && v.bone[0] == Hips && p.y < hipY) {
             float t = smooth((hipY - p.y) / std::max(.05f, (hipY - kneeY) * .8f)) * .9f, l = smooth(.5f + p.x / (2.4f * half));
             v.bone[0] = Hips; v.bone[1] = LUpperLeg; v.bone[2] = RUpperLeg; v.w[0] = 1 - t; v.w[1] = t * l; v.w[2] = t * (1 - l); v.w[3] = 0;
-         } else if (v.loose && v.bone[0] == Head && p.y < J[Neck].y) {
+         } else if (!spring && v.loose && v.bone[0] == Head && p.y < J[Neck].y) {
             float t = smooth((J[Neck].y - p.y) / std::max(.05f, (J[Neck].y - J[Spine].y) * .5f)) * .85f;
             v.bone[0] = Head; v.bone[1] = UpperChest; v.w[0] = 1 - t; v.w[1] = t; v.w[2] = v.w[3] = 0;
          }
@@ -114,15 +132,22 @@ RigResult rigAvatar(const Avatar& A, const UnitRig& U, const std::string& id) {
       }
       return out;
    };
-   auto hi = poseMesh(A.verts), lo = poseMesh(A.lowVerts);
+   auto hi = poseMesh(A.verts, false), lo = poseMesh(A.lowVerts, false); std::vector<AvVertex> hiP, loP; if (!springs.empty()) { hiP = poseMesh(A.verts, true); loP = poseMesh(A.lowVerts, true); }
 
    // Stand on the ground, sit on the unit's axis, match the height exactly.
    float sole = 1e9f; for (auto& v : hi) { float f = 0; for (int k = 0; k < 4; ++k) if (v.bone[k] == LFoot || v.bone[k] == RFoot || v.bone[k] == LToes || v.bone[k] == RToes) f += v.w[k]; if (f > .5f) sole = std::min(sole, v.pos.y); }
    if (sole > 1e8f) sole = std::min(P[LFoot].y, P[RFoot].y) - .08f;
    float top = A.headTop * s - J[Head].y + P[Head].y - sole, f = U.height / std::max(top, .05f);
    V3 off{-P[Hips].x, -sole, (has[Hips] ? S[Hips].p.z : 0) / f - P[Hips].z};
-   for (auto* m : {&hi, &lo}) for (auto& v : *m) v.pos = (v.pos + off) * f;
+   for (auto* m : {&hi, &lo, &hiP, &loP}) for (auto& v : *m) v.pos = (v.pos + off) * f;
+   for (auto& q : springs) { q.pos = (q.pos + off) * f; q.tail = (q.tail + off) * f; q.radius *= s * f; } for (auto& c : colliders) { c.a = (c.a + off) * f; c.b = (c.b + off) * f; c.radius *= s * f; }
    for (V3& p : P) p = (p + off) * f;
+   // Skirts and coats: the unit's strides are wider than most avatars were made for, so the legs always count as obstacles.
+   const size_t ownColliders = colliders.size(); bool cloth = false; for (auto& q : springs) cloth |= q.anchor == Hips && q.tail.y < P[LUpperLeg].y;
+   if (cloth) for (int b : {LUpperLeg, RUpperLeg, LLowerLeg, RLowerLeg}) {
+      std::vector<float> d; for (auto& v : hi) if (v.bone[0] == b && v.w[0] > .7f && !v.loose) { V3 ax = P[b + 1] - P[b], c = P[b] + ax * clampf(dot(v.pos - P[b], ax) / std::max(dot(ax, ax), 1e-6f), 0, 1); d.push_back(len(v.pos - c)); }
+      if (d.size() < 8) continue; std::nth_element(d.begin(), d.begin() + ptrdiff_t(d.size() / 2), d.end()); AvCollider c; c.anchor = b; c.a = lerp(P[b], P[b + 1], b == LUpperLeg || b == RUpperLeg ? .12f : 0); c.b = P[b + 1]; c.radius = d[d.size() / 2]; colliders.push_back(c);
+   }
    V3 anatomicalHand[2] = {P[LHand], P[RHand]};
 
    // The game holds weapons a fixed distance in front of the hand joint. Slide the joint up the forearm so that the grip meets the avatar's palm.
@@ -156,20 +181,50 @@ RigResult rigAvatar(const Avatar& A, const UnitRig& U, const std::string& id) {
       for (size_t i = 0; i < pos.size(); ++i) get(i);
       for (size_t i = 0; i < pos.size(); ++i) o.world[i].p = pos[i];
    };
-   auto emit = [&](OutModel& o, const std::vector<AvVertex>& in, const std::vector<AvGroup>& gs, const int* slot) {
-      for (auto& v : in) {
-         OutVertex q; q.pos = v.pos; q.nrm = v.nrm; q.u = v.u; q.v = v.v; std::map<int, float> w; for (int k = 0; k < 4; ++k) if (v.w[k] > 0) w[slot[v.bone[k]]] += v.w[k];
-         std::vector<std::pair<float, int>> r; for (auto& e : w) r.push_back({e.second, e.first}); std::sort(r.rbegin(), r.rend()); if (r.size() > 3) r.resize(3); float t = 0; for (auto& e : r) t += e.first;
-         q.w[0] = 0; for (size_t k = 0; k < r.size(); ++k) { q.bone[k] = u8(r[k].second); q.w[k] = r[k].first / t; }
-         o.verts.push_back(q);
-      }
-      for (auto& g : gs) if (!g.idx.empty()) o.groups.push_back({id + (g.atlas ? "b" : "a"), g.atlas == 1, g.twoSided, g.idx});
-   };
    Writer w; size_t file = w.begin("ucfb");
-   for (int i = 0; i < 2; ++i) if (A.used[i]) writeTexture(w, id + (i ? "b" : "a"), A.atlas[i], i == 1);
+   // slot: the model's bone for each body part, or for each spring once index >= HB_COUNT.
+   auto vertex = [&](const AvVertex& v, const std::function<int(int, int)>& slot) {
+      OutVertex q; q.pos = v.pos; q.nrm = v.nrm; q.u = v.u; q.v = v.v; std::map<int, float> w; for (int k = 0; k < 4; ++k) if (v.w[k] > 0) w[slot(v.bone[k], v.spr[k])] += v.w[k];
+      std::vector<std::pair<float, int>> r; for (auto& e : w) r.push_back({e.second, e.first}); std::sort(r.rbegin(), r.rend()); if (r.size() > 3) r.resize(3); float t = 0; for (auto& e : r) t += e.first;
+      q.w[0] = 0; for (size_t k = 0; k < r.size(); ++k) { q.bone[k] = u8(r[k].second); q.w[k] = r[k].first / t; }
+      return q;
+   };
+   auto group = [&](const AvGroup& g, const std::string& material) { OutGroup o; o.texture = textures + strf("_%d", g.page); o.material = material; o.cutout = g.cutout; o.twoSided = g.twoSided; return o; };
+   auto moves = [](const std::vector<AvVertex>& v, const std::vector<u32>& ix, size_t t) { return v[ix[t]].sprung() || v[ix[t + 1]].sprung() || v[ix[t + 2]].sprung(); };
+   // Writes one level of detail: the main model (body plus the stand-in for hair and cloth) and, for avatars with spring bones, the moving parts.
+   std::vector<phys::Rig> levels;
+   auto level = [&](OutModel& o, const std::vector<AvVertex>& in, const std::vector<AvVertex>& ph, const std::vector<AvGroup>& gs, const std::vector<AvVertex>& source, const int* slot, const std::vector<AvSpring>& sp, const std::vector<AvCollider>& co, char tag) {
+      for (auto& v : in) o.verts.push_back(vertex(v, [&](int b, int) { return slot[b]; }));
+      for (int pass = 0; pass < 2; ++pass) for (auto& g : gs) { OutGroup q = group(g, o.name + (pass ? "r" : "")); for (size_t t = 0; t + 2 < g.idx.size(); t += 3) if ((!sp.empty() && moves(source, g.idx, t)) == (pass == 1)) q.idx.insert(q.idx.end(), {g.idx[t], g.idx[t + 1], g.idx[t + 2]}); if (!q.idx.empty()) o.groups.push_back(q); }
+      const size_t segments = writeModel(w, o); phys::Rig R; if (sp.empty()) return;
+      auto pv = [](V3 v) { return phys::Vec{v.x, v.y, v.z}; };
+      std::map<int, u32> bodies; auto body = [&](int b) { int i = slot[b]; auto e = bodies.emplace(i, u32(R.body.size())); if (e.second) { phys::Body q; q.crc = boneCrc(o.bones[size_t(i)]); Xform x = o.world[size_t(i)]; V3 r[4] = {x.q.rot({1, 0, 0}), x.q.rot({0, 1, 0}), x.q.rot({0, 0, 1}), x.p}; for (int k = 0; k < 4; ++k) for (int c = 0; c < 3; ++c) q.bind[k][c] = r[k][c]; R.body.push_back(q); } return e.first->second; };
+      std::map<std::vector<u32>, u32> sets; R.scale = s * f; R.segments = u32(segments); auto bone = [](size_t i) { return strf("vbf_spring_%zu", i); };
+      for (size_t i = 0; i < co.size(); ++i) R.collider.push_back({body(co[i].anchor), i >= ownColliders, pv(co[i].a), pv(co[i].b), co[i].radius});
+      for (size_t i = 0; i < sp.size(); ++i) {
+         auto& q = sp[i]; auto set = q.colliders; if (q.anchor == Hips) for (size_t c = ownColliders; c < co.size(); ++c) set.push_back(u32(c)); auto e = sets.emplace(set, u32(R.set.size())); if (e.second) R.set.push_back(set);
+         R.spring.push_back({q.parent, body(q.anchor), boneCrc(bone(i)), e.first->second, pv(q.pos), pv(q.tail), q.stiffness, q.drag, q.radius, pv(q.gravity)});
+      }
+      // Moving triangles, strand by strand, into as many models as the bones need (the engine takes at most 127 bones per model).
+      struct T { int key; u32 g, t; }; std::vector<T> todo; for (size_t g = 0; g < gs.size(); ++g) for (size_t t = 0; t + 2 < gs[g].idx.size(); t += 3) if (moves(source, gs[g].idx, t)) { int k = 1 << 30; for (size_t c = 0; c < 3; ++c) for (i16 x : ph[gs[g].idx[t + c]].spr) if (x >= 0) k = std::min(k, int(x)); int r = k; while (r < int(sp.size()) && sp[size_t(r)].parent >= 0) r = sp[size_t(r)].parent; todo.push_back({r * 10000 + k, u32(g), u32(t)}); }
+      std::stable_sort(todo.begin(), todo.end(), [](const T& a, const T& b) { return a.key < b.key; });
+      while (!todo.empty()) {
+         OutModel m; m.name = id + tag + strf("%u", R.pieces++); m.flipWinding = o.flipWinding; m.bones = {"vbf_root"}; m.parent = {-1}; m.world = {Xform{}}; std::map<std::pair<int, int>, int> at; std::vector<OutGroup> out; for (auto& g : gs) out.push_back(group(g, o.name)); std::unordered_map<u32, u32> vm; std::vector<T> rest;
+         auto key = [&](int b, int q) { return q >= 0 ? std::make_pair(-1, q) : std::make_pair(slot[b], -1); };
+         for (auto& t : todo) {
+            std::set<std::pair<int, int>> add; for (u32 c = 0; c < 3; ++c) { auto& v = ph[gs[t.g].idx[t.t + c]]; for (int k = 0; k < 4; ++k) if (v.w[k] > 0 && !at.count(key(v.bone[k], v.spr[k]))) add.insert(key(v.bone[k], v.spr[k])); }
+            if (m.bones.size() + add.size() > kBonesPerModel) { rest.push_back(t); continue; }
+            for (auto& k : add) { at[k] = int(m.bones.size()); m.parent.push_back(0); if (k.second >= 0) { m.bones.push_back(bone(size_t(k.second))); m.world.push_back({Quat{}, sp[size_t(k.second)].pos}); } else { m.bones.push_back(o.bones[size_t(k.first)]); m.world.push_back(o.world[size_t(k.first)]); } }
+            for (u32 c = 0; c < 3; ++c) { u32 i = gs[t.g].idx[t.t + c]; auto e = vm.emplace(i, u32(m.verts.size())); if (e.second) m.verts.push_back(vertex(ph[i], [&](int b, int q) { return at.at(key(b, q)); })); out[t.g].idx.push_back(e.first->second); }
+         }
+         for (auto& g : out) if (!g.idx.empty()) m.groups.push_back(g);
+         writeModel(w, m); if (rest.size() == todo.size() || R.pieces > 60) throw Error("the avatar's hair and cloth need too many bones"); todo.swap(rest);
+      }
+      levels.push_back(R);
+   };
    OutModel mh; mh.name = id; bones(U.hi, mh, true); int slot[HB_COUNT];
    for (int b = 0; b < HB_COUNT; ++b) { slot[b] = 0; for (size_t i = 0; i < mh.bones.size(); ++i) if (boneCrc(mh.bones[i]) == crc[to[b]]) slot[b] = int(i); }
-   emit(mh, hi, A.groups, slot); writeModel(w, mh);
+   level(mh, hi, hiP, A.groups, A.verts, slot, springs, colliders, 'p');
    if (U.hasLow) {
       // Distant soldiers share one simplified skeleton, so the far model takes the unit's own proportions.
       int ls[HB_COUNT]; V3 T[HB_COUNT], dir[HB_COUNT]; float k[HB_COUNT];
@@ -180,10 +235,11 @@ RigResult rigAvatar(const Avatar& A, const UnitRig& U, const std::string& id) {
       }
       T[LHand] = has[LHand] ? S[LHand].p : T[LHand]; T[RHand] = has[RHand] ? S[RHand].p : T[RHand]; V3 PP[HB_COUNT]; std::copy(P, P + HB_COUNT, PP); PP[LHand] = anatomicalHand[0]; PP[RHand] = anatomicalHand[1];
       for (int b = 0; b < HB_COUNT; ++b) if (child[b] >= 0) { V3 d = PP[child[b]] - PP[b], t = T[child[b]] - T[b]; dir[b] = norm(d); if (len(d) > .01f) k[b] = clampf(dot(t, dir[b]) / len(d), .4f, 2.5f); }
-      for (auto& v : lo) { V3 o; for (int q = 0; q < 4; ++q) if (v.w[q] > 0) { int b = v.bone[q]; V3 d = v.pos - PP[b]; if (child[b] >= 0) d += dir[b] * (dot(d, dir[b]) * (k[b] - 1)); o += (T[b] + d) * v.w[q]; } v.pos = o; }
-      float lt = 0; for (auto& v : lo) lt = std::max(lt, v.pos.y); (void)lt;
-      OutModel ml; ml.name = id + "l"; bones(U.low, ml, false); emit(ml, lo, A.lowGroups, ls); writeModel(w, ml);
+      auto fit = [&](V3 p, int b) { V3 d = p - PP[b]; if (child[b] >= 0) d += dir[b] * (dot(d, dir[b]) * (k[b] - 1)); return T[b] + d; };
+      for (auto* m : {&lo, &loP}) for (auto& v : *m) { V3 o; for (int q = 0; q < 4; ++q) if (v.w[q] > 0) o += fit(v.pos, v.bone[q]) * v.w[q]; v.pos = o; }
+      for (auto& q : springs) { q.pos = fit(q.pos, q.anchor); q.tail = fit(q.tail, q.anchor); } for (auto& c : colliders) { c.a = fit(c.a, c.anchor); c.b = fit(c.b, c.anchor); }
+      OutModel ml; ml.name = id + "l"; bones(U.low, ml, false); level(ml, lo, loP, A.lowGroups, A.lowVerts, ls, springs, colliders, 'q');
    }
    Bytes z = patchZaf(U.zaf, id, nt); writeRawChunk(w, "zaf_", z);
-   w.end(file); R.lvl = std::move(w.b); return R;
+   w.end(file); R.lvl = std::move(w.b); if (!levels.empty()) phys::save(R.physics, levels); return R;
 }

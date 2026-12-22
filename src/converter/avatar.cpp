@@ -25,38 +25,33 @@ Image decode(const cgltf_image* im) {
 }
 
 // One rectangle of one source texture that ends up in an atlas.
-struct Island { Mat mat; int sheet = 0; float u0 = 1e9f, v0 = 1e9f, u1 = -1e9f, v1 = -1e9f; float weight = 1; int x = 0, y = 0, w = 0, h = 0; int iw = 0, ih = 0; size_t headVerts = 0, verts = 0; bool holes = false, used = true; };
+struct Island { Mat mat; int sheet = 0; float u0 = 1e9f, v0 = 1e9f, u1 = -1e9f, v1 = -1e9f; int x = 0, y = 0, w = 0, h = 0, page = 0; int iw = 0, ih = 0; bool holes = false, used = true; };
 
-bool pack(std::vector<Island*>& v, float scale, int size) {
-   const int pad = 4;
-   for (auto* i : v) { i->w = std::max(4, int(float(i->iw) * (i->u1 - i->u0) * scale * i->weight)); i->h = std::max(4, int(float(i->ih) * (i->v1 - i->v0) * scale * i->weight)); }
-   std::sort(v.begin(), v.end(), [](Island* a, Island* b) { return a->h > b->h; });
-   // Skyline packing.
-   struct Seg { int x, y, w; }; std::vector<Seg> sky{{0, 0, size}};
-   for (auto* i : v) {
-      int w = i->w + pad * 2, h = i->h + pad * 2, bestY = 1 << 30, bestI = -1;
-      for (size_t s = 0; s < sky.size(); ++s) {
-         if (sky[s].x + w > size) break;
-         int y = 0, left = w; for (size_t k = s; k < sky.size() && left > 0; ++k) { y = std::max(y, sky[k].y); left -= sky[k].w; }
-         if (y + h <= size && y < bestY) { bestY = y; bestI = int(s); }
-      }
-      if (bestI < 0) return false;
-      int x = sky[size_t(bestI)].x; i->x = x + pad; i->y = bestY + pad;
-      std::vector<Seg> ns; bool placed = false;
-      for (auto& s : sky) {
-         if (s.x + s.w <= x || s.x >= x + w) { if (s.x >= x + w && !placed) { ns.push_back({x, bestY + h, w}); placed = true; } ns.push_back(s); continue; }
-         if (s.x < x) ns.push_back({s.x, s.y, x - s.x});
-         if (!placed) { ns.push_back({x, bestY + h, w}); placed = true; }
-         if (s.x + s.w > x + w) ns.push_back({x + w, s.y, s.x + s.w - x - w});
-      }
-      if (!placed) ns.push_back({x, bestY + h, w});
-      sky.swap(ns);
+const int kPad = 4;
+struct Sheet { int w, h; bool cutout, own; struct Seg { int x, y, w; }; std::vector<Seg> sky; int used = 0; };
+bool place(Sheet& p, Island& i) {                       // skyline packing
+   int w = i.w + kPad * 2, h = i.h + kPad * 2, bestY = 1 << 30, bestI = -1; auto& sky = p.sky; if (p.own) return false;
+   for (size_t s = 0; s < sky.size(); ++s) {
+      if (sky[s].x + w > p.w) break;
+      int y = 0, left = w; for (size_t k = s; k < sky.size() && left > 0; ++k) { y = std::max(y, sky[k].y); left -= sky[k].w; }
+      if (y + h <= p.h && y < bestY) { bestY = y; bestI = int(s); }
    }
-   return true;
+   if (bestI < 0) return false;
+   int x = sky[size_t(bestI)].x; i.x = x + kPad; i.y = bestY + kPad; p.used = std::max(p.used, bestY + h);
+   std::vector<Sheet::Seg> ns; bool placed = false;
+   for (auto& s : sky) {
+      if (s.x + s.w <= x || s.x >= x + w) { if (s.x >= x + w && !placed) { ns.push_back({x, bestY + h, w}); placed = true; } ns.push_back(s); continue; }
+      if (s.x < x) ns.push_back({s.x, s.y, x - s.x});
+      if (!placed) { ns.push_back({x, bestY + h, w}); placed = true; }
+      if (s.x + s.w > x + w) ns.push_back({x + w, s.y, s.x + s.w - x - w});
+   }
+   if (!placed) ns.push_back({x, bestY + h, w});
+   sky.swap(ns); return true;
 }
+int pow2(int n) { int p = 4; while (p < n) p *= 2; return p; }
 
 void blit(Image& dst, const Island& i, const Image& src) {
-   const int pad = 4; float su = (i.u1 - i.u0) * float(src.w) / float(i.w), sv = (i.v1 - i.v0) * float(src.h) / float(i.h);
+   const int pad = std::max({kPad, dst.w - i.w, dst.h - i.h}) * (i.x ? 0 : 1) + (i.x ? kPad : 0); float su = (i.u1 - i.u0) * float(src.w) / float(i.w), sv = (i.v1 - i.v0) * float(src.h) / float(i.h);
    auto wrap = [](int a, int n) { a %= n; return a < 0 ? a + n : a; };
    for (int y = -pad; y < i.h + pad; ++y) for (int x = -pad; x < i.w + pad; ++x) {
       int dx = i.x + x, dy = i.y + y; if (dx < 0 || dy < 0 || dx >= dst.w || dy >= dst.h) continue;
@@ -75,6 +70,7 @@ void blit(Image& dst, const Island& i, const Image& src) {
 }
 
 void decimate(std::vector<AvVertex>& verts, std::vector<AvGroup>& groups, size_t target, V3 head, float headScale) {
+   size_t have = 0; for (auto& g : groups) have += g.idx.size() / 3; if (!target || have <= target) return;
    // One combined pass spreads the error evenly over the whole avatar. The face is measured enlarged, because that is where people look.
    std::vector<u32> idx, out; std::vector<u8> owner(verts.size(), 0); for (size_t g = 0; g < groups.size(); ++g) for (u32 i : groups[g].idx) { idx.push_back(i); owner[i] = u8(g); }
    std::vector<V3> pos(verts.size()); std::vector<float> at(verts.size() * 5);
@@ -148,6 +144,37 @@ Avatar loadVrm(const Bytes& file, const Options& opt) {
    }
    for (size_t i = 0; i < d->nodes_count; ++i) for (const cgltf_node* n = &d->nodes[i]; n && nodeBone[size_t(n - d->nodes)] < 0; n = n->parent) if (aimed[size_t(n - d->nodes)] >= 0) { anchor[i] = aimed[size_t(n - d->nodes)]; loose[i] = false; break; }
 
+   // ---- spring bones: hair, skirts, ribbons ----
+   std::vector<int> springOf(d->nodes_count, -1); auto inTree = [&](double n) { return n >= 0 && n < double(d->nodes_count); };
+   if (opt.physics) {
+      struct Raw { int node, tail; float stiff, drag, radius; V3 grav; std::vector<u32> col; }; std::vector<Raw> raws; std::vector<bool> seen(d->nodes_count, false); auto vec = [](const Json& j, V3 z) { return j.t == Json::Arr ? V3{float(j[size_t(0)].num()), float(j[1].num()), float(j[2].num())} : j.t == Json::Obj ? V3{float(j["x"].num()), float(j["y"].num()), float(j["z"].num())} : z; };
+      std::vector<std::vector<u32>> cg; auto addCol = [&](int node, V3 a, V3 b, float r) { auto* m = world[size_t(node)].data(); A.colliders.push_back({anchor[size_t(node)], face(xf(m, a, 1)), face(xf(m, b, 1)), r}); return u32(A.colliders.size() - 1); };
+      auto groupsOf = [&](const Json& j) { std::vector<u32> r; for (auto& g : j.a) if (g.num(-1) >= 0 && g.num() < double(cg.size())) for (u32 c : cg[size_t(g.num())]) if (std::find(r.begin(), r.end(), c) == r.end()) r.push_back(c); return r; };
+      auto add = [&](int n, int tail, const Json& j, const char* st, const std::vector<u32>& col) { if (seen[size_t(n)] || nodeBone[size_t(n)] >= 0) return; seen[size_t(n)] = true; raws.push_back({n, tail, float(j[st].num(1)), clampf(float(j["dragForce"].num(.5)), 0, 1), float(j["hitRadius"].num(0)), face(vec(j["gravityDir"], {0, -1, 0})) * float(j["gravityPower"].num(0)), col}); };
+      if (v0) {
+         const Json& sa = ext0["secondaryAnimation"];
+         for (auto& g : sa["colliderGroups"].a) { cg.emplace_back(); double n = g["node"].num(-1); if (inTree(n)) for (auto& c : g["colliders"].a) { V3 o = vec(c["offset"], {}); o.z = -o.z; cg.back().push_back(addCol(int(n), o, o, float(c["radius"].num()))); } }
+         for (auto& g : sa["boneGroups"].a) { auto col = groupsOf(g["colliderGroups"]); for (auto& b : g["bones"].a) if (inTree(b.num(-1))) {
+            std::function<void(const cgltf_node*, int)> walk = [&](const cgltf_node* n, int depth) { int i = int(n - d->nodes); if (depth > 200 || nodeBone[size_t(i)] >= 0) return; add(i, n->children_count ? int(n->children[0] - d->nodes) : -1, g, "stiffiness", col); for (size_t k = 0; k < n->children_count; ++k) walk(n->children[k], depth + 1); };
+            walk(&d->nodes[size_t(b.num())], 0); } }
+      } else for (size_t e = 0; e < d->data_extensions_count; ++e) {
+         auto& x = d->data_extensions[e]; if (!x.name || !x.data || strcmp(x.name, "VRMC_springBone")) continue; Json sb = Json::parse(x.data, strlen(x.data)); std::vector<int> cid;
+         for (auto& c : sb["colliders"].a) { double n = c["node"].num(-1); cid.push_back(-1); if (!inTree(n)) continue; auto &sp = c["shape"]["sphere"], &cp = c["shape"]["capsule"]; if (sp.t == Json::Obj) { V3 o = vec(sp["offset"], {}); cid.back() = int(addCol(int(n), o, o, float(sp["radius"].num()))); } else if (cp.t == Json::Obj) cid.back() = int(addCol(int(n), vec(cp["offset"], {}), vec(cp["tail"], {}), float(cp["radius"].num()))); }
+         for (auto& g : sb["colliderGroups"].a) { cg.emplace_back(); for (auto& c : g["colliders"].a) if (c.num(-1) >= 0 && c.num() < double(cid.size()) && cid[size_t(c.num())] >= 0) cg.back().push_back(u32(cid[size_t(c.num())])); }
+         for (auto& sp : sb["springs"].a) { auto col = groupsOf(sp["colliderGroups"]); auto& js = sp["joints"].a; for (size_t k = 0; k + 1 < js.size(); ++k) if (inTree(js[k]["node"].num(-1)) && inTree(js[k + 1]["node"].num(-1))) add(int(js[k]["node"].num()), int(js[k + 1]["node"].num()), js[k], "stiffness", col); }
+      }
+      auto depth = [&](int n) { int k = 0; for (auto* p = d->nodes[size_t(n)].parent; p && k < 1000; p = p->parent) ++k; return k; };
+      std::stable_sort(raws.begin(), raws.end(), [&](const Raw& a, const Raw& b) { return depth(a.node) < depth(b.node); });
+      std::vector<int> own(d->nodes_count, -1); if (raws.size() > 8000) raws.clear();
+      for (auto& r : raws) {
+         AvSpring q; q.node = r.node; q.anchor = anchor[size_t(r.node)]; q.pos = nodePos(r.node); auto* up = d->nodes[size_t(r.node)].parent; V3 dir = up ? q.pos - nodePos(int(up - d->nodes)) : V3{0, -1, 0}; if (len(dir) < 1e-4f) dir = {0, -1, 0};
+         q.tail = r.tail >= 0 ? nodePos(r.tail) : q.pos + norm(dir) * .07f; if (len(q.tail - q.pos) < 1e-3f) q.tail = q.pos + norm(dir) * .02f;
+         for (auto* p = up; p && nodeBone[size_t(p - d->nodes)] < 0; p = p->parent) if (own[size_t(p - d->nodes)] >= 0) { q.parent = own[size_t(p - d->nodes)]; break; }
+         q.stiffness = r.stiff; q.drag = r.drag; q.radius = r.radius; q.gravity = r.grav; q.colliders = r.col; own[size_t(r.node)] = int(A.springs.size()); A.springs.push_back(q);
+      }
+      for (size_t i = 0; i < d->nodes_count; ++i) for (const cgltf_node* n = &d->nodes[i]; n && nodeBone[size_t(n - d->nodes)] < 0; n = n->parent) if (own[size_t(n - d->nodes)] >= 0) { springOf[i] = own[size_t(n - d->nodes)]; break; }
+   }
+
    std::vector<Mat> mats(d->materials_count + 1);
    for (size_t i = 0; i < d->materials_count; ++i) {
       auto& m = d->materials[i]; Mat& o = mats[i]; auto& p = m.pbr_metallic_roughness;
@@ -186,7 +213,7 @@ Avatar loadVrm(const Bytes& file, const Options& opt) {
          std::vector<u32> rm(ap->count, ~0u);
          std::string key = strf("%zd|%.3f,%.3f,%.3f,%.3f|%d%d", mt.img ? ptrdiff_t(mt.img - d->images) : -1, mt.col[0], mt.col[1], mt.col[2], mt.col[3], mt.cutout, mt.blend);
          auto ins = islOf.emplace(key, isl.size()); if (ins.second) { Island is; is.mat = mt; is.sheet = mt.cutout; isl.push_back(is); } size_t si = ins.first->second;
-         auto gi = groupOf.emplace(std::make_pair(si, mt.twoSided), raw.size()); if (gi.second) { raw.push_back({mt.cutout, mt.twoSided, {}}); grpIsl.push_back(si); } AvGroup& G = raw[gi.first->second];
+         auto gi = groupOf.emplace(std::make_pair(si, mt.twoSided), raw.size()); if (gi.second) { raw.push_back({0, mt.twoSided, {}, mt.cutout}); grpIsl.push_back(si); } AvGroup& G = raw[gi.first->second];
          float minu = 1e9f, minv = 1e9f;
          if (at) for (u32 k : ix) { float t[2] = {0, 0}; cgltf_accessor_read_float(at, k, t, 2); minu = std::min(minu, t[0]); minv = std::min(minv, t[1]); }
          float shU = std::isfinite(minu) && at ? std::floor(minu + 1e-4f) : 0, shV = std::isfinite(minv) && at ? std::floor(minv + 1e-4f) : 0;
@@ -196,17 +223,17 @@ Avatar loadVrm(const Bytes& file, const Options& opt) {
                rm[k] = u32(A.verts.size()); AvVertex v; float t[4] = {0, 0, 0, 0}; cgltf_accessor_read_float(ap, k, t, 3); V3 p{t[0], t[1], t[2]}; V3 nr{0, 1, 0};
                if (an) { cgltf_accessor_read_float(an, k, t, 3); nr = {t[0], t[1], t[2]}; }
                if (at) { cgltf_accessor_read_float(at, k, t, 2); v.u = t[0] - shU; v.v = t[1] - shV; }
-               float acc[HB_COUNT] = {0}, lw = 0;
+               std::map<std::pair<int, int>, float> acc; float lw = 0;
                if (!jm.empty() && aj && aw) {
                   cgltf_uint j4[4] = {0, 0, 0, 0}; float w4[4] = {0, 0, 0, 0}; cgltf_accessor_read_uint(aj, k, j4, 4); cgltf_accessor_read_float(aw, k, w4, 4); float s = w4[0] + w4[1] + w4[2] + w4[3];
                   if (s < 1e-6f) { w4[0] = s = 1; } V3 P, N;
-                  for (int q = 0; q < 4; ++q) if (w4[q] > 0) { if (j4[q] >= jm.size()) throw Error("the VRM file is damaged"); float w = w4[q] / s; P += xf(jm[j4[q]].data(), p, 1) * w; N += xf(jm[j4[q]].data(), nr, 0) * w; size_t nd = size_t(n.skin->joints[j4[q]] - d->nodes); acc[anchor[nd]] += w; if (loose[nd]) lw += w; }
+                  for (int q = 0; q < 4; ++q) if (w4[q] > 0) { if (j4[q] >= jm.size()) throw Error("the VRM file is damaged"); float w = w4[q] / s; P += xf(jm[j4[q]].data(), p, 1) * w; N += xf(jm[j4[q]].data(), nr, 0) * w; size_t nd = size_t(n.skin->joints[j4[q]] - d->nodes); acc[{anchor[nd], springOf[nd]}] += w; if (loose[nd]) lw += w; }
                   p = P; nr = N;
-               } else { p = xf(world[ni].data(), p, 1); nr = xf(world[ni].data(), nr, 0); acc[anchor[ni]] = 1; lw = loose[ni]; }
+               } else { p = xf(world[ni].data(), p, 1); nr = xf(world[ni].data(), nr, 0); acc[{anchor[ni], springOf[ni]}] = 1; lw = loose[ni]; }
                v.pos = face(p); v.nrm = norm(face(nr)); v.loose = lw > .5f;
                if (!std::isfinite(v.pos.x + v.pos.y + v.pos.z + v.u + v.v)) throw Error("the VRM file is damaged");
-               for (int q = 0; q < 4; ++q) { int b = int(std::max_element(acc, acc + HB_COUNT) - acc); v.bone[q] = u8(b); v.w[q] = acc[b]; acc[b] = 0; }
-               Island& I = isl[si]; I.u0 = std::min(I.u0, v.u); I.u1 = std::max(I.u1, v.u); I.v0 = std::min(I.v0, v.v); I.v1 = std::max(I.v1, v.v); ++I.verts; if (v.bone[0] == Head && !v.loose) ++I.headVerts;
+               for (int q = 0; q < 4 && !acc.empty(); ++q) { auto b = std::max_element(acc.begin(), acc.end(), [](auto& x, auto& y) { return x.second < y.second; }); v.bone[q] = u8(b->first.first); v.spr[q] = i16(b->first.second); v.w[q] = b->second; acc.erase(b); }
+               Island& I = isl[si]; I.u0 = std::min(I.u0, v.u); I.u1 = std::max(I.u1, v.u); I.v0 = std::min(I.v0, v.v); I.v1 = std::max(I.v1, v.v);
                A.verts.push_back(v); vertIsl.push_back(si);
             }
             G.idx.push_back(rm[k]);
@@ -220,7 +247,7 @@ Avatar loadVrm(const Bytes& file, const Options& opt) {
    std::vector<Image> src(isl.size());
    for (size_t i = 0; i < isl.size(); ++i) {
       Island& I = isl[i]; src[i] = decode(I.mat.img); I.iw = src[i].w; I.ih = src[i].h; I.u1 = std::max(I.u1, I.u0 + 4.f / float(I.iw)); I.v1 = std::max(I.v1, I.v0 + 4.f / float(I.ih));
-      I.u1 = std::min(I.u1, I.u0 + 4); I.v1 = std::min(I.v1, I.v0 + 4); if (I.headVerts * 2 > I.verts) I.weight = 1.5f;
+      I.u1 = std::min(I.u1, I.u0 + 4); I.v1 = std::min(I.v1, I.v0 + 4);
    }
    // Cut-out materials: drop triangles that are completely transparent and treat textures without any holes as solid.
    for (size_t g = 0; g < raw.size(); ++g) {
@@ -234,7 +261,7 @@ Avatar loadVrm(const Bytes& file, const Options& opt) {
       }
       raw[g].idx.swap(keep);
    }
-   for (size_t g = 0; g < raw.size(); ++g) { Island& I = isl[grpIsl[g]]; if (!I.holes) { I.sheet = 0; raw[g].atlas = 0; } }
+   for (size_t g = 0; g < raw.size(); ++g) { Island& I = isl[grpIsl[g]]; if (!I.holes) { I.sheet = 0; raw[g].cutout = false; } }
    // Hair strands are closed tubes. Drawing their insides as well would only make front and back flicker, so they become single-sided.
    for (size_t g = 0, ng = raw.size(); g < ng; ++g) {
       if (!raw[g].twoSided) continue; const auto ix = raw[g].idx; std::map<std::array<float, 3>, u32> weld; std::vector<u32> w(ix.size());
@@ -244,7 +271,7 @@ Avatar loadVrm(const Bytes& file, const Options& opt) {
       std::map<std::pair<u32, u32>, int> edge; for (size_t t = 0; t + 2 < w.size(); t += 3) for (size_t k = 0; k < 3; ++k) { u32 a = w[t + k], b = w[t + (k + 1) % 3]; if (a != b) ++edge[{std::min(a, b), std::max(a, b)}]; }
       struct C { int edges = 0, open = 0, verts = 0, hair = 0; }; std::map<u32, C> comp; for (auto& e : edge) { C& c = comp[root(e.first.first)]; ++c.edges; c.open += e.second == 1; }
       for (size_t i = 0; i < ix.size(); ++i) { C& c = comp[root(w[i])]; ++c.verts; c.hair += A.verts[ix[i]].bone[0] == Head; }
-      AvGroup shut{raw[g].atlas, false, {}}; std::vector<u32> rest;
+      AvGroup shut{0, false, {}, raw[g].cutout}; std::vector<u32> rest;
       for (size_t t = 0; t + 2 < ix.size(); t += 3) { C& c = comp[root(w[t])]; auto& d = c.hair * 2 > c.verts && c.open * 100 < c.edges * 12 ? shut.idx : rest; d.insert(d.end(), {ix[t], ix[t + 1], ix[t + 2]}); }
       raw[g].idx.swap(rest); if (!shut.idx.empty()) { raw.push_back(shut); grpIsl.push_back(grpIsl[g]); }
    }
@@ -253,19 +280,27 @@ Avatar loadVrm(const Bytes& file, const Options& opt) {
       A.verts.swap(nv); vertIsl.swap(ni); if (A.verts.empty()) throw Error("the avatar has no visible mesh");
       std::vector<bool> any(isl.size(), false); for (size_t i : vertIsl) any[i] = true; for (size_t i = 0; i < isl.size(); ++i) isl[i].used = any[i];
    }
-   for (int s = 0; s < 2; ++s) {
-      std::vector<Island*> v; for (auto& i : isl) if (i.sheet == s && i.used) v.push_back(&i);
-      if (v.empty()) continue;
-      float lo = 0, hi = 1; if (pack(v, 1, opt.textureSize)) lo = 1; else for (int it = 0; it < 12; ++it) { float m = (lo + hi) / 2; (pack(v, m, opt.textureSize) ? lo : hi) = m; }
-      if (!pack(v, lo, opt.textureSize)) throw Error("the avatar's textures do not fit");
-      A.used[s] = true; Image& a = A.atlas[s]; a.w = a.h = opt.textureSize; a.px.assign(size_t(a.w) * a.h * 4, s ? 0 : 128);
-      for (size_t i = 0; i < isl.size(); ++i) if (isl[i].sheet == s && isl[i].used) blit(a, isl[i], src[i]);
+   // Every picture keeps its original resolution (up to TextureSize). Small ones share a page, large ones get their own.
+   std::vector<Sheet> sheets; std::vector<Island*> order; for (auto& i : isl) if (i.used) order.push_back(&i);
+   for (auto* i : order) {
+      float w = float(i->iw) * (i->u1 - i->u0), h = float(i->ih) * (i->v1 - i->v0), k = std::min(1.f, float(opt.textureSize) / std::max(w, h));
+      i->w = std::max(4, int(std::ceil(w * k - .01f))); i->h = std::max(4, int(std::ceil(h * k - .01f)));
    }
+   std::sort(order.begin(), order.end(), [](Island* a, Island* b) { return a->h != b->h ? a->h > b->h : a->w > b->w; });
+   const int shared = std::min(opt.textureSize, 2048);      // the engine stores texture positions in steps of 1/2048
+   for (auto* i : order) {
+      const bool cut = i->sheet == 1;
+      if (std::max(i->w, i->h) > shared - kPad * 2) { i->x = i->y = 0; i->page = int(sheets.size()); sheets.push_back({pow2(i->w), pow2(i->h), cut, true, {}, i->h}); continue; }
+      bool ok = false; for (size_t p = 0; p < sheets.size() && !ok; ++p) if (sheets[p].cutout == cut && place(sheets[p], *i)) { i->page = int(p); ok = true; }
+      if (!ok) { sheets.push_back({shared, shared, cut, false, {{0, 0, shared}}, 0}); i->page = int(sheets.size()) - 1; if (!place(sheets.back(), *i)) throw Error("the avatar's textures do not fit"); }
+   }
+   for (auto& p : sheets) { AvPage g; g.cutout = p.cutout; g.img.w = p.w; g.img.h = p.own ? p.h : pow2(p.used); g.img.px.assign(size_t(g.img.w) * g.img.h * 4, p.cutout ? 0 : 128); A.pages.push_back(std::move(g)); }
+   for (size_t i = 0; i < isl.size(); ++i) if (isl[i].used) blit(A.pages[size_t(isl[i].page)].img, isl[i], src[i]);
    for (size_t i = 0; i < A.verts.size(); ++i) {
-      auto& v = A.verts[i]; auto& I = isl[vertIsl[i]]; float n = float(opt.textureSize);
-      v.u = (float(I.x) + clampf((v.u - I.u0) / (I.u1 - I.u0), 0, 1) * float(I.w)) / n; v.v = (float(I.y) + clampf((v.v - I.v0) / (I.v1 - I.v0), 0, 1) * float(I.h)) / n;
+      auto& v = A.verts[i]; auto& I = isl[vertIsl[i]]; auto& p = A.pages[size_t(I.page)].img;
+      v.u = (float(I.x) + clampf((v.u - I.u0) / (I.u1 - I.u0), 0, 1) * float(I.w)) / float(p.w); v.v = (float(I.y) + clampf((v.v - I.v0) / (I.v1 - I.v0), 0, 1) * float(I.h)) / float(p.h);
    }
-   for (auto& g : raw) { AvGroup* t = nullptr; for (auto& o : A.groups) if (o.atlas == g.atlas && o.twoSided == g.twoSided) t = &o; if (!t) { A.groups.push_back({g.atlas, g.twoSided, {}}); t = &A.groups.back(); } t->idx.insert(t->idx.end(), g.idx.begin(), g.idx.end()); }
+   for (size_t k = 0; k < raw.size(); ++k) { auto& g = raw[k]; if (g.idx.empty()) continue; g.page = isl[grpIsl[k]].page; AvGroup* t = nullptr; for (auto& o : A.groups) if (o.page == g.page && o.twoSided == g.twoSided) t = &o; if (!t) { A.groups.push_back({g.page, g.twoSided, {}, g.cutout}); t = &A.groups.back(); } t->idx.insert(t->idx.end(), g.idx.begin(), g.idx.end()); }
 
    // Highest point of the head, ignoring stray hair tips.
    std::vector<float> ys; for (auto& v : A.verts) if (v.bone[0] == Head) ys.push_back(v.pos.y);

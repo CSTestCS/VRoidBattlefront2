@@ -21,8 +21,9 @@ Put .vrm files into the folder of the unit they should replace:
    ...
 
 - Put in as many as you like. Every time that unit spawns, one is picked
-  at random. (Up to 8 per unit are in use in any one battle, and 40 in
-  total; with more, each battle draws a new selection.)
+  at random. There is no fixed limit. The game is a 32-bit program, so only
+  its memory decides how many fit into one battle; with very many, each
+  battle draws a new selection.
 - The same file may be used for several units.
 - "_All Imperial soldiers" and the like cover every ordinary soldier of
   that faction whose own folder is empty. Heroes are not included.
@@ -34,6 +35,11 @@ game starts normally.
 
 In VRoid Studio use "Export as VRM". Both VRM 0.0 and VRM 1.0 work. The
 avatar keeps its own proportions and is scaled to the height of the unit.
+Meshes and textures are used in full quality, so there is no need to reduce
+anything when exporting.
+
+Hair, skirts and accessories move with the physics set up in the avatar
+(the "spring bones" from VRoid Studio), including its collision shapes.
 
 
 CUSTOM ANIMATIONS FROM MIXAMO (OPTIONAL)
@@ -73,8 +79,10 @@ These replace the animations used with rifles, which most other weapons share.
 Put a weapon in front to replace only that one:  pistol idle.fbx,
 bazooka run.fbx, tool idle.fbx
 
-The game has room for only about three different sets of custom animations in
-one battle. Units beyond that use their normal animations.
+The game's own animation table has room for about three different sets of
+custom animations in one battle. Units beyond that use their normal
+animations. If you also install the BF2GameExt mod, which enlarges that
+table, this mod notices and uses the extra room.
 
 
 UNITS FROM OTHER MODS
@@ -93,7 +101,8 @@ GOOD TO KNOW
 - Droidekas and vehicles cannot be replaced.
 - If a class has a unit limit, the count on the spawn screen does not
   include soldiers that wear an avatar.
-- Hair and skirts move with the body but have no physics.
+- The original game draws only nine soldiers in full detail at a time. This
+  mod raises that to about ninety, so avatars stay detailed in big battles.
 - Two-handed weapon holds are made for the original body. On very long or
   short arms the left hand may not touch the weapon exactly.
 
@@ -110,7 +119,8 @@ IF SOMETHING IS WRONG
   full source code is in the project this download came from.
 - Another mod already uses dinput8.dll (for example BF2GameExt): keep
   theirs, and rename this one to dinput8_vroid.dll.
-- Crashes or stutter: set TextureSize to 512 in VRoid\Settings.ini.
+- Stutter on an old computer: set Triangles to 8000, DistantTriangles to 2000
+  and TextureSize to 1024 in VRoid\Settings.ini.
 - Double-click "VRoid Converter.exe" to convert without starting the game.
   Hold Shift while doing so to convert everything again.
 
@@ -120,5 +130,6 @@ Delete GameData\dinput8.dll and the folder GameData\VRoid.
 
 
 This mod contains no material from the game, VRoid or Mixamo. It uses cgltf,
-stb, ufbx and meshoptimizer; see Licenses.txt. Please respect the terms of use
+stb, ufbx and meshoptimizer, and engine details documented by BF2GameExt; see
+Licenses.txt. Please respect the terms of use
 of the avatars you load. Not affiliated with Lucasfilm, Pandemic, pixiv or Adobe.

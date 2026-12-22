@@ -4,7 +4,7 @@
 #include <mutex>
 #include <thread>
 extern std::string g_log;
-static const char* const kVersion = "VRoidBF2 converter 1";
+static const char* const kVersion = "VRoidBF2 converter 2";
 
 const UnitFolder kUnits[] = {
    {"Republic", "Clone Trooper", "rep_inf_ep?_rifleman* rep_inf_rifleman*"}, {"Republic", "Heavy Trooper", "rep_inf_ep?_rocketeer*"}, {"Republic", "Clone Engineer", "rep_inf_ep?_engineer*"},
@@ -44,8 +44,9 @@ Settings readSettings(const fs::path& f) {
    for (size_t i = 0; i < t.size();) {
       size_t e = t.find('\n', i); if (e == std::string::npos) e = t.size(); std::string l = t.substr(i, e - i); i = e + 1; size_t c = l.find(';'); if (c != std::string::npos) l.resize(c);
       size_t q = l.find('='); if (q == std::string::npos) continue; std::string k = lower(trim(l.substr(0, q))), v = lower(trim(l.substr(q + 1))); int n = atoi(v.c_str()); bool b = v == "yes" || v == "true" || v == "on" || n != 0;
-      if (k == "texturesize") s.o.textureSize = n <= 256 ? 256 : n <= 512 ? 512 : n <= 1024 ? 1024 : 2048;
-      else if (k == "triangles") s.o.triangles = std::min(std::max(n, 500), 30000); else if (k == "distanttriangles") s.o.lowTriangles = std::min(std::max(n, 100), 4000);
+      if (k == "texturesize") s.o.textureSize = n <= 0 ? 4096 : n <= 256 ? 256 : n <= 512 ? 512 : n <= 1024 ? 1024 : n <= 2048 ? 2048 : n <= 4096 ? 4096 : 8192;   // "full"
+      else if (k == "triangles") s.o.triangles = n <= 0 ? 0 : std::max(n, 500); else if (k == "distanttriangles") s.o.lowTriangles = n <= 0 ? 0 : std::max(n, 100);
+      else if (k == "physics") s.o.physics = b;
       else if (k == "includeoriginal") s.includeOriginal = b; else if (k == "enabled") s.enabled = b;
    }
    return s;
@@ -83,7 +84,7 @@ BuildReport buildAll(const fs::path& gd, bool force, const Progress& progress) {
    auto folders = scan(root, nullptr); if (!set.enabled) folders.clear();
    std::vector<fs::path> sides = list(lvl / "side", ".lvl");
    // ---- anything changed? ----
-   u64 fp = hash64(kVersion, strlen(kVersion)); { int v[5] = {set.o.textureSize, set.o.triangles, set.o.lowTriangles, set.includeOriginal, set.enabled}; fp = hash64(v, sizeof v, fp); }
+   u64 fp = hash64(kVersion, strlen(kVersion)); { int v[6] = {set.o.textureSize, set.o.triangles, set.o.lowTriangles, set.o.physics, set.includeOriginal, set.enabled}; fp = hash64(v, sizeof v, fp); }
    for (auto& f : folders) for (auto& e : f.entries) { fp = hash64(f.label.data(), f.label.size(), fp); fp = stamp(e.vrm, fp); for (auto& c : e.clips) { fp = hash64(c.first.data(), c.first.size(), fp); fp = stamp(c.second.path, fp); } }
    { int bad = 0; std::string old = g_log; scan(root, &bad); g_log = old; fp = hash64(&bad, sizeof bad, fp); }
    if (!folders.empty()) for (auto& s : sides) fp = stamp(s, fp);
@@ -91,7 +92,7 @@ BuildReport buildAll(const fs::path& gd, bool force, const Progress& progress) {
    if (!force) try { auto b = readFile(cache / "stamp.txt"); if (trim(std::string(b.begin(), b.end())) == stampText && fs::exists(cache / "manifest.txt")) { R.upToDate = true; return R; } } catch (Error&) {}
 
    g_log.clear(); logf("%s", kVersion); scan(root, &R.problems); progress(0, "Reading game files...");
-   struct Job { std::string id, file; fs::path vrm; std::shared_ptr<UnitRig> rig; bool ok = false, low = false; float scale = 1; };
+   struct Job { std::string id, tex; fs::path vrm; std::shared_ptr<UnitRig> rig; bool ok = false, low = false; float scale = 1; };
    struct AnimJob { std::string name; const Clips* clips; std::shared_ptr<UnitRig> rig; bool ok = false; };
    struct Use { std::string id, anim; }; struct Unit { u32 hash; std::set<u32> subs; std::string name, label; std::vector<Use> uses; };
    std::map<std::string, Job> jobs; std::map<std::string, AnimJob> anims; std::vector<Unit> units; std::string manifest;
@@ -119,9 +120,10 @@ BuildReport buildAll(const fs::path& gd, bool force, const Progress& progress) {
             catch (std::exception& e) { if (pass == 0) { ++R.problems; logf("PROBLEM: %s (%s) keeps its original look: %s", f.label.c_str(), c->name.c_str(), e.what()); } continue; }
             taken.insert(c->name); Unit u{nameHash(c->name), info.subs, c->name, f.label, {}};
             for (auto& e : f.entries) try {
-               u64 h = fileHash(e.vrm); u64 k[3] = {h, rig->key, 0}; h = hash64(k, sizeof k, hash64(kVersion, strlen(kVersion))); h = hash64(&set.o, sizeof set.o, h);
+               const u64 h0 = fileHash(e.vrm); u64 h = h0; u64 k[3] = {h, rig->key, 0}; h = hash64(k, sizeof k, hash64(kVersion, strlen(kVersion))); int ov[4] = {set.o.textureSize, set.o.triangles, set.o.lowTriangles, set.o.physics}; h = hash64(ov, sizeof ov, h);
+               u64 th = hash64(&h0, 8, hash64(kVersion, strlen(kVersion))); th = hash64(ov, sizeof(int), th);
                std::string id = strf("v%010llx", (unsigned long long)(h & 0xffffffffffull)), an;
-               Job& j = jobs[id]; if (j.id.empty()) { j.id = id; j.vrm = e.vrm; j.rig = rig; }
+               Job& j = jobs[id]; if (j.id.empty()) { j.id = id; j.tex = strf("t%010llx", (unsigned long long)(th & 0xffffffffffull)); j.vrm = e.vrm; j.rig = rig; }
                if (!e.clips.empty()) {
                   u64 ch = hash64(rig->zaf.data(), rig->zaf.size(), hash64(&rig->info.rootScale, sizeof(float), hash64(kVersion, strlen(kVersion)))); for (auto& cl : e.clips) { ch = hash64(cl.first.data(), cl.first.size(), ch); u64 q = fileHash(cl.second.path); ch = hash64(&q, 8, ch); }
                   an = strf("w%08llx", (unsigned long long)((ch ^ ch >> 32) & 0xffffffffull)); auto& aj = anims[an]; if (aj.name.empty()) aj = {an, &e.clips, rig, false};
@@ -135,16 +137,17 @@ BuildReport buildAll(const fs::path& gd, bool force, const Progress& progress) {
 
       // ---- convert, one VRM at a time per worker ----
       std::map<fs::path, std::vector<Job*>> byVrm; size_t total = 0;
-      for (auto& kv : jobs) { Job& j = kv.second; if (!force) try { auto b = readFile(cache / (j.id + ".txt")); std::string t(b.begin(), b.end()); int low = 0; if (fs::exists(cache / (j.id + ".lvl")) && sscanf(t.c_str(), "%f %d", &j.scale, &low) == 2) { j.low = low; j.ok = true; continue; } } catch (Error&) {} byVrm[j.vrm].push_back(&j); ++total; }
+      for (auto& kv : jobs) { Job& j = kv.second; if (!force) try { auto b = readFile(cache / (j.id + ".txt")); std::string t(b.begin(), b.end()); int low = 0; if (fs::exists(cache / (j.id + ".lvl")) && fs::exists(cache / (j.tex + ".lvl")) && fs::exists(cache / (j.tex + "h.lvl")) && sscanf(t.c_str(), "%f %d", &j.scale, &low) == 2) { j.low = low; j.ok = true; continue; } } catch (Error&) {} byVrm[j.vrm].push_back(&j); ++total; }
       std::vector<std::pair<fs::path, std::vector<Job*>>> work(byVrm.begin(), byVrm.end()); std::atomic<size_t> next{0}, done{0}; std::mutex mu;
       auto worker = [&] {
          for (size_t i; (i = next++) < work.size();) {
             std::string name = u8s(work[i].first.filename()); { std::lock_guard<std::mutex> l(mu); progress(.05f + .85f * float(done) / float(std::max<size_t>(total, 1)), "Converting " + name + "..."); }
             try {
                Avatar A = loadVrm(readFile(work[i].first), set.o); size_t tr = 0, lt = 0; for (auto& g : A.groups) tr += g.idx.size() / 3; for (auto& g : A.lowGroups) lt += g.idx.size() / 3;
-               logf("%s: %zu triangles -> %zu near / %zu far", name.c_str(), A.sourceTris, tr, lt);
+               logf("%s: %zu triangles, %zu near / %zu far; %zu texture pages; %zu spring bones, %zu colliders", name.c_str(), A.sourceTris, tr, lt, A.pages.size(), A.springs.size(), A.colliders.size());
+               { Bytes full, half; const std::string& t = work[i].second[0]->tex; writePages(A, t, full, half); for (auto& p : A.pages) Bytes().swap(p.img.px); writeFile(cache / (t + ".lvl"), full); writeFile(cache / (t + "h.lvl"), half); }
                for (Job* j : work[i].second) {
-                  try { auto r = rigAvatar(A, *j->rig, j->id); writeFile(cache / (j->id + ".lvl"), r.lvl); writeText(cache / (j->id + ".txt"), strf("%f %d", r.rootScale, int(j->rig->hasLow))); j->scale = r.rootScale; j->low = j->rig->hasLow; j->ok = true; }
+                  try { auto r = rigAvatar(A, *j->rig, j->id, j->tex); std::error_code pe; if (r.physics.empty()) fs::remove(cache / (j->id + ".phy"), pe); else writeText(cache / (j->id + ".phy"), r.physics); writeFile(cache / (j->id + ".lvl"), r.lvl); writeText(cache / (j->id + ".txt"), strf("%f %d", r.rootScale, int(j->rig->hasLow))); j->scale = r.rootScale; j->low = j->rig->hasLow; j->ok = true; }
                   catch (std::exception& e) { std::lock_guard<std::mutex> l(mu); ++R.problems; logf("PROBLEM: %s on %s: %s", name.c_str(), j->rig->info.geometry.c_str(), e.what()); }
                   ++done; std::lock_guard<std::mutex> l(mu); progress(.05f + .85f * float(done) / float(std::max<size_t>(total, 1)), "Converting " + name + "...");
                }
@@ -164,11 +167,11 @@ BuildReport buildAll(const fs::path& gd, bool force, const Progress& progress) {
       }
    }
    // ---- manifest ----
-   manifest = strf("vroidbf2 1\noriginal %d\n", int(set.includeOriginal)); std::map<std::string, int> ai, ni; std::set<std::string> keep{"manifest.txt", "stamp.txt", "unit names found.txt"};
-   for (auto& kv : jobs) if (kv.second.ok) { int n = int(ai.size()); ai[kv.first] = n; manifest += strf("avatar %s %d %f\n", kv.first.c_str(), int(kv.second.low), kv.second.scale); keep.insert(kv.first + ".lvl"); keep.insert(kv.first + ".txt"); }
+   manifest = strf("vroidbf2 2\noriginal %d\n", int(set.includeOriginal)); std::map<std::string, int> ai, ni; std::set<std::string> keep{"manifest.txt", "stamp.txt", "unit names found.txt"};
+   for (auto& kv : jobs) if (kv.second.ok) { int n = int(ai.size()); ai[kv.first] = n; manifest += strf("avatar %s %d %f %s\n", kv.first.c_str(), int(kv.second.low), kv.second.scale, kv.second.tex.c_str()); keep.insert(kv.first + ".phy"); keep.insert(kv.second.tex + ".lvl"); keep.insert(kv.second.tex + "h.lvl"); keep.insert(kv.first + ".lvl"); keep.insert(kv.first + ".txt"); }
    for (auto& kv : anims) if (kv.second.ok) { int n = int(ni.size()); ni[kv.first] = n; manifest += strf("anims %s %s\n", kv.first.c_str(), kv.second.rig->info.skeleton.c_str()); keep.insert(kv.first + ".lvl"); }
    for (auto& u : units) { std::string l; int n = 0; for (auto& x : u.uses) if (ai.count(x.id)) { l += strf(" %d:%d", ai[x.id], ni.count(x.anim) ? ni[x.anim] : -1); ++n; } if (!n) continue; manifest += strf("unit %08x %d%s\n", u.hash, n, l.c_str()); for (u32 s : u.subs) manifest += strf("sub %08x %08x\n", s, u.hash); ++R.units; logf("%s (%s): %d avatar%s", u.label.c_str(), u.name.c_str(), n, n == 1 ? "" : "s"); }
    R.avatars = int(ai.size()); writeText(cache / "manifest.txt", manifest); writeText(cache / "stamp.txt", stampText);
-   std::error_code ec; for (auto& e : fs::directory_iterator(cache, ec)) { auto n = u8s(e.path().filename()); auto x = u8s(e.path().extension()); if (!keep.count(n) && (x == ".lvl" || x == ".txt" || x == ".tmp")) { std::error_code e2; fs::remove(e.path(), e2); } }
+   std::error_code ec; for (auto& e : fs::directory_iterator(cache, ec)) { auto n = u8s(e.path().filename()); auto x = u8s(e.path().extension()); if (!keep.count(n) && (x == ".lvl" || x == ".txt" || x == ".phy" || x == ".tmp")) { std::error_code e2; fs::remove(e.path(), e2); } }
    progress(1, "Done"); return R;
 }
