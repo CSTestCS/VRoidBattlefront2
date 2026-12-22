@@ -1,0 +1,2 @@
+EXPORTS
+    DirectInput8Create = DirectInput8Create@20 @1
